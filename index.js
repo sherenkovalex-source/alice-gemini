@@ -41,7 +41,7 @@ export default {
       }
 
       const host = 'generativelanguage.' + 'google' + 'apis.com';
-      const path = '/v1beta/models/gemini-2.5-flash:generateContent?key=';
+      const path = '/v1beta/models/gemini-3.5-flash-lite:generateContent?key=';
       const geminiUrl = 'https://' + host + path + apiKey;
 
       const geminiResponse = await fetch(geminiUrl, {
