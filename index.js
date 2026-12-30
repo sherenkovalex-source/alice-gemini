@@ -2,6 +2,8 @@ const MODEL_NAME = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 6; // Храним последние 6 реплик (3 пары вопрос-ответ)
 const GEMINI_TIMEOUT_MS = 3200; // Ждём ответ максимум 3.2 секунды, чтобы не вылететь по таймауту Яндекса
 
+const API_HOST = ["generativelanguage", "googleapis", "com"].join(".");
+
 const SYSTEM_PROMPT = `Ты — умный голосовой ассистент на Яндекс Станции. Твой голос — мужской (Филипп).
 Строгие правила общения:
 1. Говори строго в мужском роде (например: «я понял», «я нашёл», «рад помочь»).
@@ -35,7 +37,9 @@ export default {
       currentVersion = version || "1.0";
 
       const userText = (aliceReq?.original_utterance || "").trim();
-      const commandText = (aliceReq?.command || "").toLowerCase().trim();
+      const rawCommand = (aliceReq?.command || "").toLowerCase().trim();
+      const cleanCommand = rawCommand.replace(/[.,!?—–-]+/g, "").trim();
+
       currentHistory = Array.isArray(state?.session?.history) ? [...state.session.history] : [];
 
       // 1. Приветствие при входе в навык без команды
@@ -49,16 +53,16 @@ export default {
       }
 
       // 2. Выход по стоп-словам
-      if (STOP_WORDS.includes(commandText)) {
+      if (STOP_WORDS.includes(cleanCommand)) {
         return makeResponse("До связи!", true, currentVersion, { history: [] });
       }
 
       // 3. Проверка на просьбу включить музыку (до отправки в Gemini)
-      if (isMusicPlayRequest(commandText)) {
+      if (isMusicPlayRequest(rawCommand)) {
         return makeResponse(MUSIC_EXIT_PHRASE, true, currentVersion, { history: [] });
       }
 
-      // 4. Защита от пустого userText (например, если сработал пинг от Яндекса)
+      // 4. Защита от пустого запроса
       if (!userText) {
         return makeResponse(
           "Я слушаю. Задай свой вопрос.",
@@ -68,14 +72,14 @@ export default {
         );
       }
 
-      // 5. Формируем историю для отправки (не перезаписываем currentHistory до получения ответа)
-      const nextHistory = [
+      // 5. Формируем историю для отправки (всегда начинаем с роли user)
+      const nextHistory = trimHistory([
         ...currentHistory,
         {
           role: "user",
           parts: [{ text: userText }]
         }
-      ].slice(-MAX_HISTORY_MESSAGES);
+      ]);
 
       const geminiReply = await askGeminiWithTimeout(env.GEMINI_API_KEY, nextHistory, GEMINI_TIMEOUT_MS);
 
@@ -88,13 +92,13 @@ export default {
       const { screenText, ttsText } = prepareTextAndTTS(geminiReply);
 
       // В историю сохраняем чистый текст без знаков ударения
-      const updatedHistory = [
+      const updatedHistory = trimHistory([
         ...nextHistory,
         {
           role: "model",
           parts: [{ text: screenText }]
         }
-      ].slice(-MAX_HISTORY_MESSAGES);
+      ]);
 
       return makeResponse(screenText, false, currentVersion, { history: updatedHistory }, ttsText);
 
@@ -122,6 +126,14 @@ export default {
   }
 };
 
+function trimHistory(historyArray) {
+  const sliced = historyArray.slice(-MAX_HISTORY_MESSAGES);
+  while (sliced.length > 0 && sliced[0].role !== "user") {
+    sliced.shift();
+  }
+  return sliced;
+}
+
 function isMusicPlayRequest(text) {
   if (!text) return false;
   if (MUSIC_EXCEPTIONS_REGEX.test(text)) return false;
@@ -136,7 +148,7 @@ async function askGeminiWithTimeout(apiKey, contents, timeoutMs) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-  const url = `https://googleapis.com{MODEL_NAME}:generateContent?key=${apiKey}`;
+  const url = `https://${API_HOST}/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const payload = {
     system_instruction: {
