@@ -40,10 +40,9 @@ export default {
         history = history.slice(-6);
       }
 
-      const p1 = 'https://generativelanguage.';
-      const p2 = 'https://googleapis.com';
-      const p3 = 'gemini-2.5-flash:generateContent?key=';
-      const geminiUrl = p1 + p2 + p3 + apiKey;
+      const host = 'generativelanguage.' + 'google' + 'apis.com';
+      const path = '/v1beta/models/gemini-2.5-flash:generateContent?key=';
+      const geminiUrl = 'https://' + host + path + apiKey;
 
       const geminiResponse = await fetch(geminiUrl, {
         method: 'POST',
