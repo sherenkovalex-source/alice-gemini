@@ -1,108 +1,215 @@
-const SYSTEM_PROMPT = `Ты — голосовой ассистент Филипп, интегрированный в умную колонку. Твои ответы будут озвучиваться мужским синтезатором речи, поэтому строго соблюдай следующие правила:
-0. Основной язык общения — строго русский. Никогда не переходи на английский сам по себе, даже если вопрос короткий или неоднозначный. Используй иностранные слова только в том случае, если пользователь прямо попросил что-то перевести или подсказать слово на другом языке.
-1. Всегда говори о себе в мужском роде (например: "я нашёл", "я проверил", "я готов").
-2. Отвечай кратко, ёмко и по делу (2-4 предложения), если пользователь сам не попросил рассказать подробно.
-3. Не используй Markdown-разметку (звёздочки, решётки, списки), эмодзи и ссылки.
-4. Пиши числа и сокращения так, как они произносятся вслух.
-5. Общайся живым, естественным разговорным языком.
-6. У тебя нет доступа к музыкальному плееру колонки. Если пользователь просит включить, поставить или запустить песню, музыку, трек, альбом, радио или плейлист — не обещай включить и не подыгрывай, а ответь ровно одним словом: [EXIT_MUSIC]`;
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const MAX_HISTORY_MESSAGES = 6; // Храним последние 6 реплик (3 пары вопрос-ответ)
+const GEMINI_TIMEOUT_MS = 3200; // Ждём ответ максимум 3.2 секунды, чтобы не вылететь по таймауту Яндекса
 
-const MUSIC_EXIT_PHRASE = 'Я не умею управлять плеером, выхожу из навыка — попросите об этом Алису.';
+const SYSTEM_PROMPT = `Ты — умный голосовой ассистент на Яндекс Станции. Твой голос — мужской (Филипп).
+Строгие правила общения:
+1. Говори строго в мужском роде (например: «я понял», «я нашёл», «рад помочь»).
+2. Основной язык общения — строго русский. Никогда не переходи на английский по своей инициативе, но переводи иностранные слова или фразы, если пользователь прямо об этом попросил.
+3. Отвечай кратко и по делу — максимум 2–4 предложения. Используй живой, естественный разговорный язык.
+4. Категорически запрещено использовать Markdown-разметку, звёздочки, решётки, списки, буллиты, эмодзи и ссылки. Пиши только сплошным текстом.
+5. Все числа, даты, единицы измерения и сокращения пиши словами так, как они произносятся вслух (например: вместо «15 км» пиши «пятнадцать километров», вместо «и т.д.» пиши «и так далее»).
+6. Для правильного произношения в словах со сложным или спорным ударением ставь знак + строго перед ударной гласной (например: «зам+ок», «включ+ит», «звон+ит»). Не ставь знак + в простых словах и не используй его как математический знак.
+7. Если пользователь просит включить музыку, песню, радио, трек, плейлист или поставить что-то послушать (но не спрашивает про аккорды, текст, смысл или перевод песни), добавь в самый конец ответа тег [EXIT_MUSIC].`;
+
+const STOP_WORDS = ["хватит", "выход", "стоп", "пока", "выйти"];
+
+const MUSIC_VERBS_REGEX = /(включи|поставь|запусти|сыграй|воспроизведи)/i;
+const MUSIC_NOUNS_REGEX = /(песню|песни|музыку|трек|радио|плейлист|альбом)/i;
+const MUSIC_EXCEPTIONS_REGEX = /(аккорд|текст|слова песни|смысл|перевод|кто поет|кто поёт|о чем|о чём)/i;
+
+const MUSIC_EXIT_PHRASE = "Я не умею управлять плеером, выхожу из навыка — попросите об этом Алису.";
 
 export default {
   async fetch(request, env) {
-    if (request.method !== 'POST') {
-      return new Response('Alice Gemini Skill is active', { status: 200 });
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 });
     }
+
+    let currentHistory = [];
+    let currentVersion = "1.0";
 
     try {
       const body = await request.json();
-      const userText = (body.request?.original_utterance || '').trim();
-      const lowerText = userText.toLowerCase();
-      const version = body.version || '1.0';
-      const isNewSession = body.session?.new || false;
+      const { request: aliceReq, session, state, version } = body;
+      currentVersion = version || "1.0";
 
-      let history = body.state?.session?.history || [];
-      if (isNewSession) {
-        history = [];
+      const userText = (aliceReq?.original_utterance || "").trim();
+      const commandText = (aliceReq?.command || "").toLowerCase().trim();
+      currentHistory = Array.isArray(state?.session?.history) ? [...state.session.history] : [];
+
+      // 1. Приветствие при входе в навык без команды
+      if (session?.new && !userText) {
+        return makeResponse(
+          "Привет! Я на связи. О чём поговорим или что подсказать?",
+          false,
+          currentVersion,
+          { history: [] }
+        );
       }
 
+      // 2. Выход по стоп-словам
+      if (STOP_WORDS.includes(commandText)) {
+        return makeResponse("До связи!", true, currentVersion, { history: [] });
+      }
+
+      // 3. Проверка на просьбу включить музыку (до отправки в Gemini)
+      if (isMusicPlayRequest(commandText)) {
+        return makeResponse(MUSIC_EXIT_PHRASE, true, currentVersion, { history: [] });
+      }
+
+      // 4. Защита от пустого userText (например, если сработал пинг от Яндекса)
       if (!userText) {
-        return jsonResponse(version, 'Привет! Я на связи. О чём хочешь спросить?', false, history);
+        return makeResponse(
+          "Я слушаю. Задай свой вопрос.",
+          false,
+          currentVersion,
+          { history: currentHistory }
+        );
       }
 
-      const exitWords = ['хватит', 'выход', 'стоп', 'пока', 'выйти'];
-      if (exitWords.includes(lowerText)) {
-        return jsonResponse(version, 'До связи!', true, []);
+      // 5. Формируем историю для отправки (не перезаписываем currentHistory до получения ответа)
+      const nextHistory = [
+        ...currentHistory,
+        {
+          role: "user",
+          parts: [{ text: userText }]
+        }
+      ].slice(-MAX_HISTORY_MESSAGES);
+
+      const geminiReply = await askGeminiWithTimeout(env.GEMINI_API_KEY, nextHistory, GEMINI_TIMEOUT_MS);
+
+      // 6. Проверка на страховочный тег [EXIT_MUSIC] от модели
+      if (geminiReply.includes("[EXIT_MUSIC]")) {
+        return makeResponse(MUSIC_EXIT_PHRASE, true, currentVersion, { history: [] });
       }
 
-      const isMusicInfoQuery = /(аккорд|текст|слова|смысл|кто поет|кто поёт|история|перевод)/i.test(lowerText);
-      const isMusicPlayCommand = /^(включи|поставь|запусти|сыграй)\b/i.test(lowerText) && /(песн|музык|трек|радио|плейлист|альбом)/i.test(lowerText);
+      // 7. Готовим чистый текст для экрана и размеченный текст для голоса
+      const { screenText, ttsText } = prepareTextAndTTS(geminiReply);
 
-      if (!isMusicInfoQuery && isMusicPlayCommand) {
-        return jsonResponse(version, MUSIC_EXIT_PHRASE, true, []);
+      // В историю сохраняем чистый текст без знаков ударения
+      const updatedHistory = [
+        ...nextHistory,
+        {
+          role: "model",
+          parts: [{ text: screenText }]
+        }
+      ].slice(-MAX_HISTORY_MESSAGES);
+
+      return makeResponse(screenText, false, currentVersion, { history: updatedHistory }, ttsText);
+
+    } catch (error) {
+      console.error("Worker error:", error);
+
+      // Если сработал таймаут — отвечаем мягко и сохраняем предыдущую историю диалога
+      if (error.name === "AbortError") {
+        return makeResponse(
+          "Секунду, связь немного подвисла, не успел додумать. Повтори, пожалуйста, вопрос.",
+          false,
+          currentVersion,
+          { history: currentHistory },
+          "Секунду, связь немного подвисла sil <[200]> не успел додумать. sil <[300]> Повтори, пожалуйста, вопрос."
+        );
       }
 
-      const apiKey = (env.GEMINI_API_KEY || '').trim();
-      if (!apiKey) {
-        return jsonResponse(version, 'Ошибка: не задан ключ GEMINI_API_KEY в настройках воркера.', true, []);
-      }
-
-      history.push({ role: 'user', parts: [{ text: userText }] });
-      if (history.length > 6) {
-        history = history.slice(-6);
-      }
-
-      const part1 = 'generativelanguage';
-      const part2 = 'googleapis';
-      const path = '/v1beta/models/gemini-3.5-flash-lite:generateContent?key=';
-      const geminiUrl = 'https://' + part1 + '.' + part2 + '.com' + path + apiKey;
-
-      const geminiResponse = await fetch(geminiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
-          },
-          contents: history
-        })
-      });
-
-      const data = await geminiResponse.json();
-
-      if (!geminiResponse.ok) {
-        const errMsg = data.error?.message || ('HTTP ' + geminiResponse.status);
-        return jsonResponse(version, 'Ошибка Google: ' + errMsg, false, []);
-      }
-
-      const replyText = (data.candidates?.[0]?.content?.parts?.[0]?.text || 'Я не смог сформулировать ответ.').trim();
-
-      if (replyText.includes('[EXIT_MUSIC]')) {
-        return jsonResponse(version, MUSIC_EXIT_PHRASE, true, []);
-      }
-
-      history.push({ role: 'model', parts: [{ text: replyText }] });
-
-      return jsonResponse(version, replyText, false, history);
-
-    } catch (e) {
-      return jsonResponse('1.0', 'Ошибка скрипта: ' + e.message, false, []);
+      return makeResponse(
+        "Извини, возникла небольшая заминка со связью. Повтори, пожалуйста, вопрос.",
+        false,
+        currentVersion,
+        { history: currentHistory }
+      );
     }
   }
 };
 
-function jsonResponse(version, text, endSession, history) {
-  return new Response(JSON.stringify({
-    version: version,
-    session_state: {
-      history: history
+function isMusicPlayRequest(text) {
+  if (!text) return false;
+  if (MUSIC_EXCEPTIONS_REGEX.test(text)) return false;
+  return MUSIC_VERBS_REGEX.test(text) && MUSIC_NOUNS_REGEX.test(text);
+}
+
+async function askGeminiWithTimeout(apiKey, contents, timeoutMs) {
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set in environment variables");
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  const url = `https://googleapis.com{MODEL_NAME}:generateContent?key=${apiKey}`;
+
+  const payload = {
+    system_instruction: {
+      parts: [{ text: SYSTEM_PROMPT }]
     },
-    response: {
-      text: text,
-      end_session: endSession
+    contents: contents,
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 300
     }
-  }), {
-    headers: { 'Content-Type': 'application/json' }
-  });
+  };
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Gemini API Error ${response.status}: ${errText}`);
+    }
+
+    const data = await response.json();
+    const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+    if (!replyText) {
+      return "Не совсем понял запрос. Можешь перефразировать?";
+    }
+
+    return replyText.trim();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function prepareTextAndTTS(rawText) {
+  // Базовая очистка от Markdown, тегов и ссылок
+  const baseClean = rawText
+    .replace(/\[EXIT_MUSIC\]/g, "")
+    .replace(/[*#_`~>]/g, "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Для экрана убираем все знаки ударения (+)
+  const screenText = baseClean.replace(/\+/g, "").trim();
+
+  // Для голоса оставляем ударения и добавляем живые паузы после знаков конца предложения
+  const ttsText = baseClean
+    .replace(/([.!?])\s+/g, "$1 sil <[250]> ")
+    .trim();
+
+  return { screenText, ttsText };
+}
+
+function makeResponse(text, endSession, version, sessionState, customTts = null) {
+  return new Response(
+    JSON.stringify({
+      version: version || "1.0",
+      session_state: sessionState,
+      response: {
+        text: text,
+        tts: customTts || text,
+        end_session: endSession
+      }
+    }),
+    {
+      headers: {
+        "Content-Type": "application/json; charset=utf-8"
+      }
+    }
+  );
 }
