@@ -30,7 +30,7 @@ export default {
         return jsonResponse(version, 'До связи!', true, []);
       }
 
-      const apiKey = env.GEMINI_API_KEY;
+      const apiKey = (env.GEMINI_API_KEY || '').trim();
       if (!apiKey) {
         return jsonResponse(version, 'Ошибка: не задан ключ GEMINI_API_KEY в настройках воркера.', true, []);
       }
@@ -40,9 +40,7 @@ export default {
         history = history.slice(-6);
       }
 
-      const domain = 'generativelanguage' + '.googleapis.com';
-      const path = '/v1beta/models/gemini-2.5-flash:generateContent';
-      const geminiUrl = 'https://' + domain + path + '?key=' + apiKey;
+      const geminiUrl = 'https://googleapis.com' + apiKey;
 
       const geminiResponse = await fetch(geminiUrl, {
         method: 'POST',
@@ -58,7 +56,8 @@ export default {
       const data = await geminiResponse.json();
 
       if (!geminiResponse.ok) {
-        return jsonResponse(version, 'Не удалось получить ответ от нейросети. Попробуйте повторить вопрос.', false, history);
+        const errMsg = data.error?.message || ('HTTP ' + geminiResponse.status);
+        return jsonResponse(version, 'Ошибка Google: ' + errMsg, false, []);
       }
 
       const replyText = data.candidates?.[0]?.content?.parts?.[0]?.text || 'Я не смог сформулировать ответ.';
@@ -68,7 +67,7 @@ export default {
       return jsonResponse(version, replyText, false, history);
 
     } catch (e) {
-      return jsonResponse('1.0', 'Произошла техническая ошибка при обработке запроса.', false, []);
+      return jsonResponse('1.0', 'Ошибка скрипта: ' + e.message, false, []);
     }
   }
 };
@@ -87,4 +86,3 @@ function jsonResponse(version, text, endSession, history) {
     headers: { 'Content-Type': 'application/json' }
   });
 }
- 
