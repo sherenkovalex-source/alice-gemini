@@ -87,3 +87,4 @@ function jsonResponse(version, text, endSession, history) {
     headers: { 'Content-Type': 'application/json' }
   });
 }
+ 
