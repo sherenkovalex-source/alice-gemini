@@ -73,8 +73,9 @@ export default {
     const timeoutId = setTimeout(() => controller.abort(), 3200);
 
     try {
+      const host = 'https://googleapis.com';
       const model = 'gemini-3.5-flash-lite';
-      const apiUrl = `https://googleapis.com{model}:generateContent?key=${env.GEMINI_API_KEY}`;
+      const apiUrl = 'https://' + host + '/v1beta/models/' + model + ':generateContent?key=' + env.GEMINI_API_KEY;
 
       const res = await fetch(apiUrl, {
         method: 'POST',
